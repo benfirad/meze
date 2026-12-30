@@ -25,8 +25,8 @@ jobs:
         run: pytest -q
 
   macos-swift-skydive:
-    name: macOS 14 · Swift Skydive & 3D Kitsune HUD Build
-    runs-on: macos-14
+    name: macOS · Swift Skydive & 3D Kitsune HUD Build
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Compile Meze.app (Swift 5.10 + ScreenCaptureKit + Vision + WebKit)
