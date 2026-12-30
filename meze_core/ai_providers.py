@@ -13,6 +13,11 @@ Allows switching MEZE's active AI provider and model live from the Control Panel
   * ``ollama``: Local Ollama OpenAI API (`http://127.0.0.1:11434/v1` — zero cloud tokens)
   * ``custom_openai``: Any OpenAI-compatible endpoint (OpenRouter, Groq, DeepSeek, vLLM, LM Studio)
 
+The ``auto_failover`` chain is quota-aware: when a provider fails with a subscription-wide
+quota error (HTTP 429 / ``RESOURCE_EXHAUSTED``), its remaining models are skipped and the
+router jumps straight to the next provider tier (e.g. Antigravity local bridge ->
+Mistral direct API via ``MISTRAL_API_KEY``).
+
 Secrets are resolved strictly via Hermes ``agent.secret_scope.get_secret`` (or process env in standalone mode),
 never reading ``.env`` files directly.
 """
@@ -120,6 +125,16 @@ def resolve_secret_by_name(env_name: str) -> str:
     if name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         return resolve_gemini_api_key()
     return get_scoped_secret(name)
+
+
+_QUOTA_RE = re.compile(r"quota|429|RESOURCE_EXHAUSTED|rate.?limit", re.IGNORECASE)
+
+
+def _is_quota_error(exc: BaseException) -> bool:
+    """True for subscription-wide quota/rate-limit failures where retrying another model of the same provider is pointless."""
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+        return True
+    return bool(_QUOTA_RE.search(str(exc)))
 
 
 class AIRouter:
@@ -281,10 +296,16 @@ class AIRouter:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             parsed = json.loads(resp.read().decode("utf-8"))
-        content = (((parsed.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
-        if not str(content).strip():
+        content = (((parsed.get("choices") or [{}])[0].get("message") or {}).get("content"))
+        if isinstance(content, list):
+            # Reasoning models (e.g. Mistral) return content as blocks; keep only text blocks, drop thinking.
+            content = "\n".join(
+                str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+            )
+        content = str(content or "").strip()
+        if not content:
             raise RuntimeError(f"Empty completion from {base_url} ({model})")
-        return str(content).strip()
+        return content
 
     def _call_anthropic(self, api_key: str, model: str, system_prompt: str, user_prompt: str, timeout: float = 16.0) -> str:
         if not api_key:
@@ -363,7 +384,12 @@ class AIRouter:
         json_mode: bool = False,
         allow_failover: bool | None = None,
     ) -> dict[str, Any]:
-        """Run completion on the selected AI provider with optional automatic failover."""
+        """Run completion on the selected AI provider with optional automatic failover.
+
+        Failover is quota-aware: a 429/RESOURCE_EXHAUSTED from one provider skips its
+        remaining models (rotating models of the same subscription won't help) and jumps
+        straight to the next provider tier — e.g. Antigravity bridge -> Mistral direct API.
+        """
         with self._lock:
             primary_p = provider_override or str(self._state["brain_provider"])
             primary_m = model_override or str(self._state["brain_model"])
@@ -375,6 +401,7 @@ class AIRouter:
                 ("gemini", "gemini-2.5-flash"),
                 ("antigravity", "gemini-3.8-flash-high"),
                 ("antigravity", "claude-sonnet-5-5-high"),
+                ("mistral", "mistral-large-latest"),
                 ("mistral", "mistral-small-latest"),
             ):
                 if (fp, fm) not in candidates:
@@ -382,7 +409,10 @@ class AIRouter:
 
         errors: list[str] = []
         t0 = time.perf_counter()
-        for prov, mdl in candidates:
+        idx = 0
+        while idx < len(candidates):
+            prov, mdl = candidates[idx]
+            idx += 1
             t_try = time.perf_counter()
             try:
                 txt = self._invoke_single_provider(
@@ -404,6 +434,9 @@ class AIRouter:
                 }
             except Exception as exc:
                 errors.append(f"{prov}/{mdl}: {exc}")
+                if _is_quota_error(exc):
+                    # Quota errors are subscription-wide: drop this provider's remaining models.
+                    candidates = candidates[:idx] + [c for c in candidates[idx:] if c[0] != prov]
                 continue
 
         raise RuntimeError("All configured AI providers failed: " + " | ".join(errors)[:500])
