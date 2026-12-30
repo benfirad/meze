@@ -1,0 +1,913 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent !important;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    background: transparent !important;
+  }
+  /* Anti-AI-slop utilitarian micro-label: matte obsidian, crisp 6px radius, GPU transform+opacity only */
+  #label {
+    position: fixed;
+    left: 0;
+    top: 0;
+    transform: translate3d(-9999px, -9999px, 0) scale(0.96);
+    transform-origin: left center;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: rgba(20, 20, 19, 0.93);
+    border: 1px solid rgba(255, 254, 247, 0.11);
+    color: #efeee8;
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    transition: opacity 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+    will-change: transform, opacity;
+  }
+  /* Crisp macOS-grade control cursor pointer with asymmetric press/release timing */
+  #meze-cursor {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 26px;
+    height: 26px;
+    transform: translate3d(-9999px, -9999px, 0);
+    opacity: 0;
+    transition: opacity 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+    will-change: transform, opacity;
+    filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.38));
+    z-index: 10;
+  }
+  #meze-cursor svg {
+    display: block;
+    width: 26px;
+    height: 26px;
+    transform-origin: 3px 2px;
+    transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  #meze-cursor.pressing svg {
+    transform: scale(0.84);
+    transition: transform 0.065s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #label, #meze-cursor, #meze-cursor svg {
+      transition-duration: 0.05s !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="meze-cursor">
+  <svg viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <path d="M3.2 2.2L3.4 20.6L8.2 15.9L11.7 23.1L14.8 21.6L11.3 14.4L18.1 14.2L3.2 2.2Z"
+          fill="#141413" stroke="#FFFEF7" stroke-width="1.75" stroke-linejoin="round"/>
+  </svg>
+</div>
+<div id="label"></div>
+
+<script src="three.min.js"></script>
+<script src="GLTFLoader.js"></script>
+<script>
+(() => {
+  const labelEl = document.getElementById("label");
+  const cursorEl = document.getElementById("meze-cursor");
+  const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const STATES = {
+    acting:    { sticky: false, docked: false, showCursor: true  },
+    typing:    { sticky: false, docked: false, showCursor: true  },
+    listening: { sticky: true,  docked: true,  showCursor: false },
+    speaking:  { sticky: true,  docked: true,  showCursor: false },
+    thinking:  { sticky: true,  docked: true,  showCursor: false },
+    shield:    { sticky: true,  docked: true,  showCursor: false },
+    alert:     { sticky: false, docked: true,  showCursor: false },
+    idle:      { sticky: false, docked: true,  showCursor: false }
+  };
+
+  let W = window.innerWidth;
+  let H = window.innerHeight;
+
+  const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, powerPreference: "high-performance", preserveDrawingBuffer: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(W, H);
+  renderer.setClearColor(0x000000, 0);
+  if (THREE.sRGBEncoding) renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.OrthographicCamera(0, W, H, 0, -800, 800);
+  camera.position.z = 320;
+
+  scene.add(new THREE.HemisphereLight(0xfff8ef, 0x2c2722, 1.05));
+  const sunLight = new THREE.DirectionalLight(0xfff2e0, 1.18);
+  sunLight.position.set(170, 280, 240);
+  scene.add(sunLight);
+  const fillLight = new THREE.DirectionalLight(0xd8c8b4, 0.52);
+  fillLight.position.set(-180, 95, -130);
+  scene.add(fillLight);
+
+  function toWorldY(sy) { return H - sy; }
+  function getDockPos() {
+    return { x: Math.max(136, W - 128), y: Math.max(136, H - 104) };
+  }
+
+  function stepCriticallyDampedSpring(pos, vel, target, omega, dt) {
+    const expTerm = Math.exp(-omega * dt);
+    const delta = pos - target;
+    const c1 = vel + omega * delta;
+    const nextPos = target + (delta + c1 * dt) * expTerm;
+    const nextVel = (vel - c1 * omega * dt) * expTerm;
+    return [nextPos, nextVel];
+  }
+
+  const actorRoot = new THREE.Group();
+  actorRoot.visible = false;
+  scene.add(actorRoot);
+
+  const isoViewGroup = new THREE.Group();
+  isoViewGroup.rotation.x = 0.20;
+  actorRoot.add(isoViewGroup);
+
+  const shadowCanvas = document.createElement("canvas");
+  shadowCanvas.width = 64; shadowCanvas.height = 64;
+  const sctx = shadowCanvas.getContext("2d");
+  const grad = sctx.createRadialGradient(32, 32, 4, 32, 32, 30);
+  grad.addColorStop(0, "rgba(0,0,0,0.34)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  sctx.fillStyle = grad;
+  sctx.fillRect(0, 0, 64, 64);
+  const shadowMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(88, 34),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(shadowCanvas), transparent: true, depthWrite: false })
+  );
+  shadowMesh.rotation.x = -Math.PI / 2;
+  shadowMesh.position.set(0, 0.5, -4);
+  isoViewGroup.add(shadowMesh);
+
+  const auraMat = new THREE.MeshBasicMaterial({ color: 0xe6e2d6, transparent: true, opacity: 0.24, side: THREE.DoubleSide });
+  const auraRing = new THREE.Mesh(new THREE.RingGeometry(25, 26.8, 40), auraMat);
+  auraRing.rotation.x = -Math.PI / 2;
+  auraRing.position.set(0, 0.8, -4);
+  isoViewGroup.add(auraRing);
+
+  const foxYawGroup = new THREE.Group();
+  isoViewGroup.add(foxYawGroup);
+
+  const fallbackMesh = new THREE.Mesh(
+    new THREE.OctahedronGeometry(14, 1),
+    new THREE.MeshStandardMaterial({ color: 0xcd7f24, flatShading: true })
+  );
+  fallbackMesh.position.set(0, 22, 0);
+  foxYawGroup.add(fallbackMesh);
+
+  // =========================================================================
+  // GENUINE SKINNED 3-TAILED KITSUNE / AHRI RIG (Extracted from Fox.glb itself!)
+  // Zero duplicate fox bodies, zero tacked-on cylinders: all 3 tails share the
+  // Fox's exact UV fur texture, white brush tip, hip skinning, and 3-bone chains.
+  // =========================================================================
+  let mixer = null;
+  let loadedModel = null;
+  const actions = {};
+  const clipWeights = { Survey: 1.0, Walk: 0.0, Run: 0.0 };
+  let gltfLoading = false;
+  let gltfReady = false;
+
+  // Each entry: { slot: -1|0|+1, b1, b2, b3 }
+  let kitsuneChains = [];
+  let centerChain = null;
+
+  let smoothLift = 0.22;
+  let smoothFan  = 0.54;
+  let smoothCurl = 0.14;
+  let smoothDrag = 0.0;
+  let tailFlareImpulse = 0.0;
+
+  const _qBase1 = new THREE.Quaternion();
+  const _qBase2 = new THREE.Quaternion();
+  const _qBase3 = new THREE.Quaternion();
+  const _qDelta = new THREE.Quaternion();
+  const _euler  = new THREE.Euler(0, 0, 0, "ZYX");
+
+  function blendClips(targetName, timeScale, dt) {
+    if (!mixer) return;
+    const rate = 1 - Math.exp(-14.0 * dt);
+    let sum = 0;
+    for (const name of ["Survey", "Walk", "Run"]) {
+      const act = actions[name];
+      if (!act) continue;
+      const goal = (name === targetName) ? 1.0 : 0.0;
+      clipWeights[name] += (goal - clipWeights[name]) * rate;
+      if (clipWeights[name] < 0.001) clipWeights[name] = 0.0;
+      sum += clipWeights[name];
+      if (name === targetName) {
+        act.timeScale = timeScale;
+      }
+    }
+    const inv = sum > 0.0001 ? (1.0 / sum) : 1.0;
+    for (const name of ["Survey", "Walk", "Run"]) {
+      const act = actions[name];
+      if (!act) continue;
+      act.enabled = true;
+      act.setEffectiveWeight(clipWeights[name] * inv);
+    }
+  }
+
+  function extractTailSubGeometry(srcGeo, tailJointIndices) {
+    const posAttr = srcGeo.attributes.position;
+    const normAttr = srcGeo.attributes.normal;
+    const uvAttr = srcGeo.attributes.uv;
+    const skinIdxAttr = srcGeo.attributes.skinIndex;
+    const skinWtAttr = srcGeo.attributes.skinWeight;
+    if (!posAttr || !skinIdxAttr || !skinWtAttr) return null;
+
+    const indexArr = srcGeo.index ? srcGeo.index.array : null;
+    const vertTotal = indexArr ? indexArr.length : posAttr.count;
+    const tailSet = new Set(tailJointIndices);
+
+    const outPos = [];
+    const outNorm = [];
+    const outUV = [];
+    const outSkinIdx = [];
+    const outSkinWt = [];
+
+    for (let t = 0; t < vertTotal; t += 3) {
+      const i0 = indexArr ? indexArr[t]     : t;
+      const i1 = indexArr ? indexArr[t + 1] : t + 1;
+      const i2 = indexArr ? indexArr[t + 2] : t + 2;
+      const tri = [i0, i1, i2];
+
+      let maxTailWeight = 0;
+      let sumTailWeight = 0;
+      for (let k = 0; k < 3; k++) {
+        const vi = tri[k];
+        let vw = 0;
+        if (tailSet.has(skinIdxAttr.getX(vi))) vw += skinWtAttr.getX(vi);
+        if (tailSet.has(skinIdxAttr.getY(vi))) vw += skinWtAttr.getY(vi);
+        if (tailSet.has(skinIdxAttr.getZ(vi))) vw += skinWtAttr.getZ(vi);
+        if (tailSet.has(skinIdxAttr.getW(vi))) vw += skinWtAttr.getW(vi);
+        if (vw > maxTailWeight) maxTailWeight = vw;
+        sumTailWeight += vw;
+      }
+
+      // Include every tail triangle cleanly (tip = 1.0, mid = 1.0, hip-root bridge >= 0.18) without body polygons
+      if (maxTailWeight >= 0.35 && (sumTailWeight / 3) >= 0.18) {
+        for (let k = 0; k < 3; k++) {
+          const vi = tri[k];
+          outPos.push(posAttr.getX(vi), posAttr.getY(vi), posAttr.getZ(vi));
+          if (normAttr) outNorm.push(normAttr.getX(vi), normAttr.getY(vi), normAttr.getZ(vi));
+          if (uvAttr) outUV.push(uvAttr.getX(vi), uvAttr.getY(vi));
+          outSkinIdx.push(skinIdxAttr.getX(vi), skinIdxAttr.getY(vi), skinIdxAttr.getZ(vi), skinIdxAttr.getW(vi));
+          outSkinWt.push(skinWtAttr.getX(vi), skinWtAttr.getY(vi), skinWtAttr.getZ(vi), skinWtAttr.getW(vi));
+        }
+      }
+    }
+
+    if (outPos.length === 0) return null;
+    const sub = new THREE.BufferGeometry();
+    sub.setAttribute("position", new THREE.Float32BufferAttribute(outPos, 3));
+    if (outNorm.length > 0) {
+      sub.setAttribute("normal", new THREE.Float32BufferAttribute(outNorm, 3));
+    } else {
+      sub.computeVertexNormals();
+    }
+    if (outUV.length > 0) sub.setAttribute("uv", new THREE.Float32BufferAttribute(outUV, 2));
+    sub.setAttribute("skinIndex", new THREE.Uint16BufferAttribute(outSkinIdx, 4));
+    sub.setAttribute("skinWeight", new THREE.Float32BufferAttribute(outSkinWt, 4));
+    return sub;
+  }
+
+  function buildThreeSkinnedKitsuneTails(model) {
+    kitsuneChains = [];
+    centerChain = null;
+
+    let foxSkinnedMesh = null;
+    let hipBone = null;
+    let t1 = null, t2 = null, t3 = null;
+
+    model.traverse((child) => {
+      if (child.isSkinnedMesh && !foxSkinnedMesh) foxSkinnedMesh = child;
+      if (child.name === "b_Hip_01") hipBone = child;
+      if (child.name === "b_Tail01_012") t1 = child;
+      if (child.name === "b_Tail02_013") t2 = child;
+      if (child.name === "b_Tail03_014") t3 = child;
+    });
+
+    if (!foxSkinnedMesh || !hipBone || !t1 || !t2 || !t3) return;
+
+    const skel = foxSkinnedMesh.skeleton;
+    const idx1 = skel.bones.indexOf(t1);
+    const idx2 = skel.bones.indexOf(t2);
+    const idx3 = skel.bones.indexOf(t3);
+    if (idx1 < 0 || idx2 < 0 || idx3 < 0) return;
+
+    // Give the center native tail a majestic Ahri/Kitsune crown proportion
+    t1.scale.set(1.28, 1.16, 1.16);
+    centerChain = { slot: 0, b1: t1, b2: t2, b3: t3 };
+
+    const tailSubGeo = extractTailSubGeometry(foxSkinnedMesh.geometry, [idx1, idx2, idx3]);
+    if (!tailSubGeo) {
+      kitsuneChains = [centerChain];
+      return;
+    }
+
+    // Spawn Left (-1) and Right (+1) twin skinned fox tails directly on b_Hip_01
+    for (const slot of [-1, 1]) {
+      const c1 = new THREE.Bone();
+      c1.name = slot < 0 ? "b_TailL01" : "b_TailR01";
+      c1.position.set(t1.position.x - 0.35, t1.position.y + (slot < 0 ? 0.5 : -0.6), t1.position.z + slot * 2.4);
+      c1.quaternion.copy(t1.quaternion);
+      c1.scale.set(1.22, 1.12, 1.12);
+
+      const c2 = new THREE.Bone();
+      c2.name = slot < 0 ? "b_TailL02" : "b_TailR02";
+      c2.position.copy(t2.position);
+      c2.quaternion.copy(t2.quaternion);
+
+      const c3 = new THREE.Bone();
+      c3.name = slot < 0 ? "b_TailL03" : "b_TailR03";
+      c3.position.copy(t3.position);
+      c3.quaternion.copy(t3.quaternion);
+
+      c1.add(c2);
+      c2.add(c3);
+      hipBone.add(c1);
+
+      const clonedBones = skel.bones.slice();
+      clonedBones[idx1] = c1;
+      clonedBones[idx2] = c2;
+      clonedBones[idx3] = c3;
+      const clonedInverses = skel.boneInverses.map((m) => m.clone());
+
+      const twinMesh = new THREE.SkinnedMesh(tailSubGeo, foxSkinnedMesh.material);
+      twinMesh.frustumCulled = false;
+      const twinSkeleton = new THREE.Skeleton(clonedBones, clonedInverses);
+      twinMesh.bind(twinSkeleton, foxSkinnedMesh.bindMatrix.clone());
+      foxSkinnedMesh.parent.add(twinMesh);
+
+      kitsuneChains.push({ slot, b1: c1, b2: c2, b3: c3 });
+    }
+
+    kitsuneChains.push(centerChain);
+  }
+
+  function updateKitsuneTails(tsSec, dt, moveSpeed, yawRate) {
+    if (!centerChain || kitsuneChains.length === 0) return;
+
+    // Capture the professional Khronos animator's current pose from center tail AFTER mixer.update(dt)
+    _qBase1.copy(centerChain.b1.quaternion);
+    _qBase2.copy(centerChain.b2.quaternion);
+    _qBase3.copy(centerChain.b3.quaternion);
+
+    let targetLift = 0.24;
+    let targetFan  = 0.56;
+    let targetCurl = 0.16;
+    let targetDrag = 0.0;
+    let waveFreq   = reducedMotion ? 1.0 : 2.5;
+    let waveAmp    = reducedMotion ? 0.04 : 0.14;
+
+    if (moveSpeed > 150) {
+      // Aerodynamic horizontal streaming during cross-screen sprint
+      targetLift = -0.10;
+      targetFan  = 0.36;
+      targetCurl = -0.05;
+      waveFreq   = reducedMotion ? 2.0 : 7.2;
+      waveAmp    = reducedMotion ? 0.05 : 0.16;
+    } else if (currentState === "listening") {
+      targetLift = 0.30 + audioLevel * 0.20;
+      targetFan  = 0.58 + audioLevel * 0.18;
+      targetCurl = 0.20;
+      waveFreq   = reducedMotion ? 1.2 : (2.4 + audioLevel * 2.4);
+      waveAmp    = reducedMotion ? 0.05 : (0.14 + audioLevel * 0.16);
+    } else if (currentState === "speaking") {
+      targetLift = 0.34;
+      targetFan  = 0.64;
+      targetCurl = 0.22;
+      waveFreq   = reducedMotion ? 1.4 : 3.8;
+      waveAmp    = reducedMotion ? 0.06 : 0.20;
+    } else if (currentState === "thinking") {
+      // Graceful trailing Kitsune vortex ribbon during 360° spin
+      targetLift = 0.18;
+      targetFan  = 0.52;
+      targetCurl = 0.24;
+      targetDrag = -0.45;
+      waveFreq   = reducedMotion ? 1.5 : 5.0;
+      waveAmp    = reducedMotion ? 0.06 : 0.20;
+    } else if (currentState === "typing") {
+      targetLift = 0.26;
+      targetFan  = 0.60;
+      targetCurl = 0.20;
+      waveFreq   = reducedMotion ? 1.5 : 6.0;
+      waveAmp    = reducedMotion ? 0.05 : 0.15;
+    } else if (currentState === "shield") {
+      // Protective forward/upward Kitsune crown
+      targetLift = 0.58;
+      targetFan  = 0.48;
+      targetCurl = 0.52;
+      waveFreq   = 1.3;
+      waveAmp    = 0.07;
+    } else if (currentState === "alert") {
+      targetLift = 0.48;
+      targetFan  = 0.74;
+      targetCurl = 0.10;
+      waveFreq   = 4.8;
+      waveAmp    = 0.18;
+    }
+
+    if (tailFlareImpulse > 0) {
+      tailFlareImpulse = Math.max(0, tailFlareImpulse - dt * 3.6);
+    }
+    const flare = Math.sin(tailFlareImpulse * Math.PI);
+    targetFan  += flare * 0.26;
+    targetLift += flare * 0.18;
+
+    const blend = 1 - Math.exp(-9.5 * dt);
+    smoothLift += (targetLift - smoothLift) * blend;
+    smoothFan  += (targetFan  - smoothFan)  * blend;
+    smoothCurl += (targetCurl - smoothCurl) * blend;
+    const clampedDrag = Math.max(-0.65, Math.min(0.65, targetDrag - yawRate * 0.05));
+    smoothDrag += (clampedDrag - smoothDrag) * blend;
+
+    // In b_Tail local coordinates (+X along spine):
+    // local Y rotation = left/right fan & horizontal wave; local Z rotation = vertical lift & S-curl!
+    for (let i = 0; i < kitsuneChains.length; i++) {
+      const ch = kitsuneChains[i];
+      const slot = ch.slot; // -1, 0, +1
+      const phase = slot * 1.25 + (slot === 0 ? 0.55 : 0.0);
+      // Guaranteed 3-brush Kitsune cascade: Top Royal Crown (0), Middle Brush (-1), Lower Brush (+1),
+      // angled so none of the 3 tails foreshortens into -Z away from the camera!
+      const tierPitch = (slot === 0) ? 0.96 : (slot < 0 ? 0.34 : -0.26);
+      const tierCurl  = (slot === 0) ? 0.34 : (slot < 0 ? 0.10 : -0.12);
+      const fanYaw    = (slot === 0) ? 0.06 : (slot < 0 ? -0.10 : 0.28) * smoothFan;
+
+      const w1 = Math.sin(tsSec * waveFreq + phase) * waveAmp;
+      const w2 = Math.sin(tsSec * waveFreq - 0.90 + phase) * (waveAmp * 1.30);
+      const w3 = Math.sin(tsSec * waveFreq - 1.80 + phase) * (waveAmp * 1.50);
+      const bob = Math.cos(tsSec * (waveFreq * 0.78) + phase) * (waveAmp * 0.55);
+
+      // Root bone (b1): full-length 3-brush silhouette separation
+      _euler.set(
+        slot * 0.06,
+        fanYaw + w1 * 0.55 + smoothDrag * 0.45,
+        -(smoothLift + tierPitch + bob * 0.65),
+        "ZYX"
+      );
+      _qDelta.setFromEuler(_euler);
+      ch.b1.quaternion.copy(_qBase1).multiply(_qDelta);
+
+      // Mid bone (b2): graceful outward S-arc
+      _euler.set(
+        0,
+        slot * (smoothFan * 0.22) + w2 + smoothDrag * 0.35,
+        -((smoothCurl + tierCurl) * 0.55 + bob * 0.85),
+        "ZYX"
+      );
+      _qDelta.setFromEuler(_euler);
+      ch.b2.quaternion.copy(_qBase2).multiply(_qDelta);
+
+      // Tip brush bone (b3): whip follow-through + plush white-tip curl
+      _euler.set(
+        0,
+        w3 + smoothDrag * 0.30,
+        -((smoothCurl + tierCurl) * 0.72 - 0.10 + bob),
+        "ZYX"
+      );
+      _qDelta.setFromEuler(_euler);
+      ch.b3.quaternion.copy(_qBase3).multiply(_qDelta);
+    }
+  }
+
+  function installGLTF(gltf) {
+    // STRICT SINGLE-INSTANCE GUARD: prevents duplicate Fox models from ever overlapping!
+    if (gltfReady) return;
+    gltfReady = true;
+
+    foxYawGroup.remove(fallbackMesh);
+    if (loadedModel) {
+      foxYawGroup.remove(loadedModel);
+      loadedModel = null;
+    }
+
+    const model = gltf.scene;
+    loadedModel = model;
+    model.scale.set(0.66, 0.66, 0.66);
+    model.position.set(0, 0, 0);
+    model.traverse((child) => {
+      if (child.isMesh && child.material) {
+        child.material.roughness = 0.56;
+        child.material.metalness = 0.02;
+      }
+    });
+
+    buildThreeSkinnedKitsuneTails(model);
+    foxYawGroup.add(model);
+
+    if (gltf.animations && gltf.animations.length > 0) {
+      mixer = new THREE.AnimationMixer(model);
+      for (const clip of gltf.animations) {
+        clip.tracks = clip.tracks.filter((tr) => !(/b_Tail0[123]_01[234]\.scale/.test(tr.name)));
+        const act = mixer.clipAction(clip);
+        act.enabled = true;
+        act.setEffectiveTimeScale(1.0);
+        act.setEffectiveWeight(clip.name === "Survey" ? 1.0 : 0.0);
+        act.play();
+        actions[clip.name] = act;
+      }
+    }
+  }
+
+  window.bootFoxGLB = function(b64) {
+    if (gltfReady || gltfLoading || !b64) return;
+    gltfLoading = true;
+    try {
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      new THREE.GLTFLoader().parse(
+        bytes.buffer,
+        "",
+        (gltf) => installGLTF(gltf),
+        () => { gltfLoading = false; }
+      );
+    } catch (_) {
+      gltfLoading = false;
+    }
+  };
+
+  // Standalone browser/preview fallback ONLY if native WKWebView bootFoxGLB didn't fire within 280ms
+  setTimeout(() => {
+    if (gltfReady || gltfLoading) return;
+    gltfLoading = true;
+    try {
+      new THREE.GLTFLoader().load(
+        "Fox.glb",
+        (gltf) => installGLTF(gltf),
+        undefined,
+        () => { gltfLoading = false; }
+      );
+    } catch (_) {
+      gltfLoading = false;
+    }
+  }, 280);
+
+  const ripples = [];
+  let pressReleaseTimer = null;
+  function spawnClickRing(sx, sy) {
+    const mesh = new THREE.Mesh(
+      new THREE.RingGeometry(4.5, 6.5, 32),
+      new THREE.MeshBasicMaterial({ color: 0xfffef7, transparent: true, opacity: 0.86, side: THREE.DoubleSide })
+    );
+    mesh.position.set(sx, toWorldY(sy), 60);
+    scene.add(mesh);
+    ripples.push({ mesh, age: 0, maxAge: 0.28 });
+
+    clearTimeout(pressReleaseTimer);
+    cursorEl.classList.add("pressing");
+    pressReleaseTimer = setTimeout(() => cursorEl.classList.remove("pressing"), 95);
+  }
+
+  function cleanCopy(raw) {
+    if (!raw) return "";
+    return String(raw)
+      .replace(/^MEZE\s*·\s*/i, "")
+      .replace(/^Fox Drop\s*·\s*/i, "")
+      .replace(/^Açılıyor:\s*/i, "")
+      .replace(/^Açıldı:\s*/i, "")
+      .replace(/^Tuş:\s*/i, "")
+      .replace(/^Yaz:\s*/i, "")
+      .replace(/^"|"$/g, "")
+      .trim();
+  }
+
+  const initDock = getDockPos();
+  let curX = W + 95, curY = initDock.y;
+  let stanceX = initDock.x, stanceY = initDock.y;
+  let velX = 0, velY = 0;
+  let curYaw = -Math.PI * 0.28;
+  let travelDirSign = -1;
+
+  let ptrX = initDock.x - 40, ptrY = initDock.y - 20;
+  let ptrTargetX = ptrX, ptrTargetY = ptrY;
+  let ptrVelX = 0, ptrVelY = 0;
+  let cursorVisible = false;
+
+  let focusTarget = null;
+  let active = false;
+  let exiting = false;
+  let running = false;
+  let audioLevel = 0;
+  let currentState = "idle";
+  let autoExitTimer = null;
+  let prevFrameTs = 0;
+
+  function computeStanceBesideTarget(tx, ty) {
+    const onRight = (tx < W - 185);
+    const sx = onRight ? Math.min(W - 92, tx + 68) : Math.max(92, tx - 68);
+    const sy = Math.min(H - 64, Math.max(76, ty + 18));
+    return { sx, sy };
+  }
+
+  function ensureLoop() {
+    if (!running) {
+      running = true;
+      prevFrameTs = performance.now();
+      requestAnimationFrame(tick);
+    }
+  }
+
+  window.foxState = function(stateName, x, y, label, pulse) {
+    const st = STATES[stateName] ? stateName : "acting";
+    if (st === "idle") {
+      window.foxHide();
+      return;
+    }
+    clearTimeout(autoExitTimer);
+    currentState = st;
+    const cfg = STATES[st];
+    const dock = getDockPos();
+    const hasPoint = (typeof x === "number" && !Number.isNaN(x) && typeof y === "number" && !Number.isNaN(y));
+
+    if (!active) {
+      curX = W + 95;
+      curY = hasPoint ? Math.min(H - 72, Math.max(92, y)) : dock.y;
+      velX = 0; velY = 0;
+      if (hasPoint) {
+        ptrX = x; ptrY = y;
+        ptrVelX = 0; ptrVelY = 0;
+      }
+      active = true;
+      actorRoot.visible = true;
+    }
+    exiting = false;
+
+    if (hasPoint) {
+      const showPtr = (cfg.showCursor || !cfg.docked);
+      if (showPtr) {
+        if (!cursorVisible) {
+          ptrX = focusTarget ? ptrX : Math.max(40, Math.min(W - 40, curX - 28));
+          ptrY = focusTarget ? ptrY : Math.max(40, Math.min(H - 40, curY - 12));
+          ptrVelX = 0; ptrVelY = 0;
+        }
+        ptrTargetX = x;
+        ptrTargetY = y;
+        cursorVisible = true;
+        cursorEl.style.transform = `translate3d(${(ptrX - 3).toFixed(1)}px, ${(ptrY - 2).toFixed(1)}px, 0)`;
+        cursorEl.style.opacity = "1";
+      } else {
+        cursorVisible = false;
+        cursorEl.style.opacity = "0";
+      }
+      focusTarget = { x, y };
+      const stPos = computeStanceBesideTarget(x, y);
+      stanceX = stPos.sx;
+      stanceY = stPos.sy;
+    } else {
+      focusTarget = null;
+      stanceX = dock.x;
+      stanceY = dock.y;
+      cursorVisible = false;
+      cursorEl.style.opacity = "0";
+    }
+
+    if (Math.abs(stanceX - curX) > 12) {
+      travelDirSign = (stanceX >= curX) ? 1 : -1;
+    }
+
+    const txt = cleanCopy(label);
+    if (txt.length > 0) {
+      labelEl.textContent = txt;
+      labelEl.style.opacity = "1";
+    } else {
+      labelEl.style.opacity = "0";
+    }
+
+    if (pulse) {
+      tailFlareImpulse = 1.0;
+      if (hasPoint) spawnClickRing(x, y);
+    }
+
+    if (!cfg.sticky) {
+      autoExitTimer = setTimeout(() => {
+        cursorVisible = false;
+        cursorEl.style.opacity = "0";
+        labelEl.style.opacity = "0";
+        exiting = true;
+        stanceX = W + 135;
+        stanceY = dock.y;
+        travelDirSign = 1;
+      }, 2600);
+    }
+
+    ensureLoop();
+  };
+
+  window.foxMove = function(x, y, label, pulse) {
+    window.foxState("acting", x, y, label, pulse);
+  };
+
+  window.foxLevel = function(lvl) {
+    audioLevel = Math.max(0, Math.min(1, Number(lvl) || 0));
+  };
+
+  window.foxHide = function() {
+    clearTimeout(autoExitTimer);
+    cursorVisible = false;
+    cursorEl.style.opacity = "0";
+    labelEl.style.opacity = "0";
+    if (!active) {
+      running = false;
+      return;
+    }
+    const dock = getDockPos();
+    exiting = true;
+    stanceX = W + 135;
+    stanceY = dock.y;
+    travelDirSign = 1;
+    ensureLoop();
+  };
+
+  function shortestAngleDiff(from, to) {
+    let d = (to - from) % (Math.PI * 2);
+    if (d > Math.PI) d -= Math.PI * 2;
+    if (d < -Math.PI) d += Math.PI * 2;
+    return d;
+  }
+
+  window.__foxDebugSnapshot = function() {
+    return {
+      gltfReady,
+      tailCount: kitsuneChains.length,
+      foxModelChildren: foxYawGroup.children.length,
+      active,
+      exiting,
+      currentState,
+      curX: +curX.toFixed(1),
+      curY: +curY.toFixed(1),
+      stanceX: +stanceX.toFixed(1),
+      stanceY: +stanceY.toFixed(1),
+      curYaw: +curYaw.toFixed(3),
+      ptrX: +ptrX.toFixed(1),
+      ptrY: +ptrY.toFixed(1),
+      weights: {
+        Survey: +clipWeights.Survey.toFixed(3),
+        Walk: +clipWeights.Walk.toFixed(3),
+        Run: +clipWeights.Run.toFixed(3)
+      }
+    };
+  };
+
+  function stepSimulation(tsSec, dt) {
+    if (cursorVisible) {
+      [ptrX, ptrVelX] = stepCriticallyDampedSpring(ptrX, ptrVelX, ptrTargetX, reducedMotion ? 45 : 22, dt);
+      [ptrY, ptrVelY] = stepCriticallyDampedSpring(ptrY, ptrVelY, ptrTargetY, reducedMotion ? 45 : 22, dt);
+      cursorEl.style.transform = `translate3d(${(ptrX - 3).toFixed(1)}px, ${(ptrY - 2).toFixed(1)}px, 0)`;
+    }
+
+    const foxOmega = reducedMotion ? 24.0 : (exiting ? 7.6 : 8.6);
+    [curX, velX] = stepCriticallyDampedSpring(curX, velX, stanceX, foxOmega, dt);
+    [curY, velY] = stepCriticallyDampedSpring(curY, velY, stanceY, foxOmega, dt);
+
+    const dx = stanceX - curX;
+    const dy = stanceY - curY;
+    const dist = Math.hypot(dx, dy);
+    const moveSpeed = Math.hypot(velX, velY);
+    const prevYaw = curYaw;
+
+    if (Math.abs(dx) > 10 && Math.abs(velX) > 22) {
+      travelDirSign = (dx >= 0) ? 1 : -1;
+    }
+
+    if (moveSpeed > 150 && dist > 16) {
+      blendClips("Run", Math.min(1.48, Math.max(1.0, moveSpeed / 660)), dt);
+      const vertBias = Math.max(-0.34, Math.min(0.34, (velY / Math.max(90, moveSpeed)) * 0.34));
+      const desiredYaw = travelDirSign * (Math.PI * 0.45 - vertBias * 0.45);
+      curYaw += shortestAngleDiff(curYaw, desiredYaw) * (1 - Math.exp(-13.0 * dt));
+    } else if (currentState === "thinking" && !exiting && dist <= 18) {
+      blendClips("Walk", 1.38, dt);
+      if (!reducedMotion) {
+        curYaw = (curYaw + dt * 4.1) % (Math.PI * 2);
+      }
+    } else if (moveSpeed > 26 && dist > 4) {
+      blendClips("Walk", 1.12, dt);
+      const faceX = focusTarget ? ((focusTarget.x >= curX) ? 1 : -1) : travelDirSign;
+      const desiredYaw = (dist < 26 ? faceX : travelDirSign) * (Math.PI * 0.38);
+      curYaw += shortestAngleDiff(curYaw, desiredYaw) * (1 - Math.exp(-12.0 * dt));
+    } else {
+      blendClips("Survey", 0.96, dt);
+      const desiredYaw = focusTarget
+        ? ((focusTarget.x >= curX) ? (Math.PI * 0.36) : (-Math.PI * 0.36))
+        : (-Math.PI * 0.36);
+      curYaw += shortestAngleDiff(curYaw, desiredYaw) * (1 - Math.exp(-11.0 * dt));
+    }
+
+    const yawRate = shortestAngleDiff(prevYaw, curYaw) / dt;
+    foxYawGroup.rotation.y = curYaw;
+    actorRoot.position.set(curX, toWorldY(curY + 18), 0);
+
+    if (mixer) {
+      mixer.update(dt);
+    }
+
+    updateKitsuneTails(tsSec, dt, moveSpeed, yawRate);
+
+    const voiceScale = 1.0 + audioLevel * 0.30;
+    auraRing.scale.set(voiceScale, voiceScale, 1);
+    auraMat.opacity = (currentState === "listening" || currentState === "speaking") ? (0.26 + audioLevel * 0.34) : 0.14;
+
+    const lw = labelEl.offsetWidth || 84;
+    const labelScale = labelEl.style.opacity === "1" ? 1.0 : 0.96;
+    let lx, ly;
+    if (cursorVisible) {
+      lx = Math.min(W - lw - 12, Math.max(12, ptrX + 18));
+      ly = Math.min(H - 32, Math.max(12, ptrY + 18));
+    } else {
+      lx = Math.min(W - lw - 14, Math.max(14, curX - lw * 0.5));
+      ly = Math.min(H - 36, Math.max(14, curY - 68));
+    }
+    labelEl.style.transform = `translate3d(${lx.toFixed(1)}px, ${ly.toFixed(1)}px, 0) scale(${labelScale})`;
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const r = ripples[i];
+      r.age += dt;
+      const p = r.age / r.maxAge;
+      if (p >= 1) {
+        scene.remove(r.mesh);
+        r.mesh.geometry.dispose();
+        r.mesh.material.dispose();
+        ripples.splice(i, 1);
+      } else {
+        const easeOut = 1 - Math.pow(1 - p, 2.4);
+        const s = 1 + easeOut * 2.5;
+        r.mesh.scale.set(s, s, 1);
+        r.mesh.material.opacity = (1 - easeOut) * 0.85;
+      }
+    }
+
+    renderer.render(scene, camera);
+  }
+
+  let simClockSec = 0;
+  window.__advanceSim = function(frames, dtSec) {
+    const step = dtSec || (1 / 60);
+    for (let i = 0; i < frames; i++) {
+      simClockSec += step;
+      stepSimulation(simClockSec, step);
+    }
+  };
+
+  function tick(ts) {
+    if (!running) return;
+    const dt = Math.min(0.05, Math.max(0.001, (ts - prevFrameTs) / 1000));
+    prevFrameTs = ts;
+    stepSimulation(ts / 1000, dt);
+
+    if (exiting && curX > W + 92 && ripples.length === 0) {
+      actorRoot.visible = false;
+      active = false;
+      exiting = false;
+      renderer.clear();
+      running = false;
+      return;
+    }
+
+    requestAnimationFrame(tick);
+  }
+
+  window.addEventListener("resize", () => {
+    W = window.innerWidth;
+    H = window.innerHeight;
+    camera.right = W;
+    camera.top = H;
+    camera.updateProjectionMatrix();
+    renderer.setSize(W, H);
+  });
+})();
+</script>
+</body>
+</html>

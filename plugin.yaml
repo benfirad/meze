@@ -1,0 +1,100 @@
+name: meze
+version: "1.0.0"
+description: >-
+  MEZE — sub-second 3-tailed Kitsune 3D macOS voice & desktop operator (Skydive AXUIElement +
+  Apple Vision Neural Engine OCR + ScreenCaptureKit ring-buffer), Universal Multi-AI Control Panel
+  (Gemini 3.8 Live, Claude, OpenAI, Mistral, OpenRouter, Ollama), Home Assistant / Echo Show
+  voice satellite bridge, PrivacyShield, E.D.I.T.H. safety gate, and Self-Healing incident engine.
+author: benfirad
+requires_hermes: ">=0.23.0"
+provides_tools:
+  - meze_speak
+  - meze_hud_notify
+  - meze_hud_highlight
+  - meze_screen_context
+  - meze_macro
+  - meze_ai_switch
+provides_hooks:
+  - on_tool_start
+  - on_session_prompt
+  - on_session_prompt_settled
+  - subagent_start
+  - subagent_stop
+provides_middleware: []
+requires_env:
+  - name: GEMINI_API_KEY
+    description: "Google Gemini API key for native sub-second Gemini Live duplex voice and multimodal screen vision"
+    url: "https://aistudio.google.com/apikey"
+    secret: true
+python_dependencies:
+  - "aiohttp>=3.9,<4"
+  - "websockets>=13,<16"
+config_schema:
+  host:
+    type: str
+    default: "127.0.0.1"
+    description: "Local bind address for the MEZE hub server (keep 127.0.0.1 unless enabling authenticated LAN mode)"
+  port:
+    type: int
+    default: 8792
+    description: "TCP port for the MEZE HTTP/WebSocket hub and Control Panel"
+  live_model:
+    type: str
+    default: "gemini-3.8-live"
+    description: "Primary Gemini Live BidiGenerateContent model ID (e.g. gemini-3.8-live, gemini-3.1-flash-live-preview)"
+  voice_name:
+    type: str
+    default: "Puck"
+    description: "Prebuilt 24kHz voice name (Puck, Aoede, Charon, Fenrir, Kore)"
+  persona_name:
+    type: str
+    default: "MEZE"
+    description: "Spoken assistant name used in live voice and the 3D Kitsune HUD"
+  wake_words:
+    type: list
+    default:
+      - "hey meze"
+      - "meze"
+      - "hey meza"
+      - "meza"
+    description: "On-device wake phrases recognized locally with 0 cloud tokens"
+  language:
+    type: str
+    default: "auto"
+    description: "Response language policy: auto (mirror user language), en, tr, es, de, etc."
+  idle_sleep_seconds:
+    type: int
+    default: 90
+    description: "Seconds of silence before closing the live voice stream back to 0-token standby"
+  privacy_shield_enabled:
+    type: bool
+    default: true
+    description: "Automatically block screen capture and AX reading on password managers, banking tabs, private windows, and secret files"
+  extra_shield_patterns:
+    type: list
+    default: []
+    description: "Additional case-insensitive app/bundle/window-title keywords blocked by PrivacyShield"
+  hub_token:
+    type: secret
+    default: ""
+    description: "Optional bearer token required by clients (mandatory automatically when host is non-loopback)"
+  enable_ui_automation:
+    type: bool
+    default: false
+    description: "Opt-in: allow mouse/keyboard Skydive UI actions from voice (still gated by E.D.I.T.H. Level 2/3 rules)"
+  home_assistant_url:
+    type: str
+    default: ""
+    description: "Optional Home Assistant base URL (e.g. http://127.0.0.1:8123) for smart-home & Echo Show satellite control"
+  home_assistant_token:
+    type: secret
+    default: ""
+    description: "Optional Home Assistant Long-Lived Access Token stored in Hermes secret config"
+  context_files:
+    type: list
+    default: []
+    description: "Optional read-only markdown context files summarized into voice sessions (PrivacyShield redacted)"
+  local_webhooks:
+    type: dict
+    default: {}
+    description: "Optional map of zero-token trigger phrases to loopback-only (127.0.0.1/localhost) HTTP webhooks"

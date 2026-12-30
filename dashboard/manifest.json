@@ -1,0 +1,7 @@
+{
+  "name": "meze",
+  "label": "MEZE HUD",
+  "description": "Sub-second 3D Kitsune voice operator, Multi-AI switcher, PrivacyShield, and zero-token macro controller",
+  "version": "1.0.0",
+  "api": "plugin_api.py"
+}
