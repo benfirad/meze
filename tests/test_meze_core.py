@@ -165,3 +165,61 @@ async def test_http_control_panel_and_endpoints(tmp_path: Path, monkeypatch: pyt
         r_heal = await client.post("/api/self-heal", json={"device": "all"}, headers=headers)
         assert r_heal.status == 200
         assert (await r_heal.json())["ok"] is True
+
+
+def test_ai_router_quota_error_skips_remaining_same_provider_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429/RESOURCE_EXHAUSTED from the Antigravity bridge must skip AGY model rotation and land on the Mistral tier."""
+    router = AIRouter(tmp_path / "ai_config.json")
+    router.update({"brain_provider": "antigravity", "brain_model": "gemini-3.8-flash-high", "auto_failover": True})
+    calls: list[str] = []
+
+    def fake_invoke(provider: str, model: str, system_prompt: str, user_prompt: str, **kw: Any) -> str:
+        calls.append(f"{provider}/{model}")
+        if provider == "antigravity":
+            raise RuntimeError("HTTP Error 429: Individual quota reached. RESOURCE_EXHAUSTED")
+        if provider == "mistral":
+            return "mistral yaniti"
+        raise RuntimeError(f"unexpected provider {provider}")
+
+    monkeypatch.setattr(router, "_invoke_single_provider", fake_invoke)
+    res = router.generate_sync("selam")
+    assert res["ok"] is True
+    assert res["provider"] == "mistral"
+    assert res["model"] == "mistral-large-latest"
+    assert res["failover_used"] is True
+    agy_calls = [c for c in calls if c.startswith("antigravity/")]
+    assert len(agy_calls) == 1  # quota is subscription-wide: no pointless AGY model rotation
+
+
+def test_openai_compat_strips_reasoning_content_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mistral reasoning models return content as blocks; only text blocks must survive."""
+    import urllib.request
+
+    router = AIRouter(tmp_path / "ai_config.json")
+
+    class FakeResp:
+        def __enter__(self) -> "FakeResp":
+            return self
+
+        def __exit__(self, *a: Any) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [
+                                    {"type": "thinking", "text": "hidden reasoning"},
+                                    {"type": "text", "text": "Merhaba"},
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8")
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=0: FakeResp())
+    out = router._call_openai_compat("https://api.mistral.ai/v1", "k", "mistral-large-latest", "sys", "q")
+    assert out == "Merhaba"
